@@ -1,9 +1,21 @@
 # Installation
 
-**REALM is not pip-installed.** There is no `pyproject.toml`, no `requirements.txt` and no setup step
-on the host. Every dependency — OmniGibson 3.9.1, Isaac Sim 5.1, PyTorch, the lot — is baked into a
-single Apptainer image, and the repo is bind-mounted into it at `/app`. Python finds REALM because
-the image sets `PYTHONPATH=/app`.
+**REALM is not pip-installed.** Every runtime dependency — OmniGibson 3.9.1, Isaac Sim 5.1,
+PyTorch, the lot — is baked into Docker or an Apptainer image, and the repo is mounted at `/app`.
+Python finds REALM because the image sets `PYTHONPATH=/app`. The root `pyproject.toml` is a virtual
+uv project containing only host-safe lint and static-test tools; it is not a runtime environment.
+
+To prepare that optional host-check environment:
+
+```sh
+uv sync --locked
+uv run ruff check realm examples tests scripts
+uv run python tests/run_suite.py --only local --strict \
+    --out tmp/suite/results.json --junit-xml tmp/suite/results.xml
+uv run python -m pytest -q tests/test_perturbation_task_types.py \
+    tests/test_cell_classification.py tests/test_robot_base_column.py \
+    tests/test_robot_definition_parity.py
+```
 
 So "installing REALM" means three things:
 
@@ -13,36 +25,35 @@ So "installing REALM" means three things:
 
 Plus a GPU. REALM does not run on CPU in any useful sense.
 
-> **Heads up before you follow the repo README.** Its install path (`./setup.sh --docker --dataset`)
-> **does not work on this branch** — it builds from `.docker/realm.Dockerfile` and `.docker/realm.def`,
-> and neither file exists any more; only the `realm_og391` pair does. Two scripts also tell you to run
-> `./scripts/download_dataset.sh`, which does not exist either. See
-> [Known issues](Known-Issues-and-Gotchas). The path documented on this page is the one that is
-> actually used.
-
 ## 1. The container image
 
-The image is `realm_og391.sif`, roughly 13 GB. Build recipes are in the repo and kept in sync:
+The image is `realm.sif`, roughly 13 GB. Build recipes are in the repo and kept in sync:
 
-- `.docker/realm_og391.def` — Apptainer, `Bootstrap: docker`, from `stanfordvl/behavior:3.9.1`
-- `.docker/realm_og391.Dockerfile` — the Docker counterpart
-- `.docker/og391-constraints.txt` — the version pins that make the stack cohere
+- `.docker/realm.def` — Apptainer, `Bootstrap: docker`, from `stanfordvl/behavior:3.9.1`
+- `.docker/realm.Dockerfile` — the Docker counterpart
+- `.docker/constraints.txt` — the version pins that make the stack cohere
 
-Both recipes do the same thing: start from the upstream BEHAVIOR 3.9.1 image, apply the seven patches
-under `realm/misc/`, then install the robotics and logging dependencies plus the vendored
+- `.docker/patches/` — REALM's complete delta from stock OmniGibson 3.9.1, twelve patches plus
+  `MANIFEST.sha256` and a `PROVENANCE` note recording how they were derived
+
+Both recipes start from the upstream BEHAVIOR 3.9.1 image, apply `.docker/patches/` to the
+installed OmniGibson, then install the robotics and logging dependencies plus the vendored
 `openpi-client`.
 
-Two separate safeguards, worth keeping straight: the `%post` section runs under `set -e`, so a
-**failed** `patch` aborts the build; and `%test` greps for a marker string from each of the seven
-patches, catching one that applied but produced the wrong result. **The greps are in `%test`, so
+**The build is self-contained** — it needs this repository and nothing else. No sibling checkout,
+no staging step, no runtime bind.
+
+Every patched file is checked against `MANIFEST.sha256` during the build, so a patch that applies
+with fuzz — or a base image whose content moved — fails the build rather than silently changing
+behaviour. `%test` additionally greps for each required semantic marker and re-checks the manifest.
+**The greps are in `%test`, so
 `apptainer build --notest` skips them** — do not build with `--notest` and assume the image is
 verified.
 
-Build it **from the repository root** — the recipe copies patches and the vendored client in by
-repo-relative path, so it will not build from anywhere else:
+Build from the repository root:
 
 ```sh
-apptainer build realm_og391.sif .docker/realm_og391.def
+apptainer build realm.sif .docker/realm.def
 ```
 
 > **Two caveats, and they are the reason there is no one-line install.**
@@ -50,20 +61,17 @@ apptainer build realm_og391.sif .docker/realm_og391.def
 > 1. **Build somewhere that is not Lustre.** On Lustre, `apptainer build --fakeroot` fails trying to
 >    change ownership inside the image rootfs. That is a filesystem limitation, not a recipe bug —
 >    build on local disk and move the resulting `.sif`.
-> 2. **A rebuilt image has never been verified.** Only the bind-mount path has been exercised. The
->    recipes are believed correct and the patch checks are real, but nobody has yet confirmed that an
->    image built from them behaves identically to the one in use. Until someone does, the substitute
->    for "an image with the patches in it" is `MODE=stockfix` — see
->    [Running evaluations](Running-Evaluations).
+> 2. Use the validated `realm.sif` for benchmark runs. Binding a host OmniGibson checkout over the
+>    installed package is a development workflow for testing a change without rebuilding.
 >
 > There is no published prebuilt image. If you are joining an existing deployment, get the `.sif`
 > path from whoever runs it rather than rebuilding.
 
-Sanity-check an image without a GPU or a job — it checks installed package versions and greps for
-each patch marker:
+Sanity-check an image without a GPU or a job — it checks installed package versions and semantic
+markers:
 
 ```sh
-apptainer test --bind /path/to/datasets:/data realm_og391.sif
+apptainer test --bind /path/to/datasets:/data realm.sif
 ```
 
 `%test` deliberately does **not** import `omnigibson` (importing it asserts that the data path
@@ -83,126 +91,124 @@ omnigibson-robot-assets/     # robot models
 omnigibson.key               # BEHAVIOR decryption key
 ```
 
-The underlying download is OmniGibson's own `python -m omnigibson.download_datasets`, and it requires
-accepting the NVIDIA Omniverse EULA. `setup.sh` wraps it, but wraps it wrongly on this branch — it
-activates a `micromamba` environment named `omnigibson`, which does not exist in the 3.9.1 image (the
-image uses a conda environment named `behavior`, on Python 3.11).
+`setup.sh --dataset` wraps the download. If you run it by hand instead, the entry point in
+OmniGibson 3.9.1 is `omnigibson/utils/asset_utils.py` — note that the 1.1.1-era
+`python -m omnigibson.download_datasets` **no longer exists**:
+
+```sh
+mkdir -p "$REALM_DATA_PATH"/{datasets,download_tmp}
+apptainer run --userns \
+  --bind "$REALM_DATA_PATH/datasets:/data" \
+  --bind "$REALM_DATA_PATH/download_tmp:/download_tmp" --env TMPDIR=/download_tmp \
+  "$REALM_SIF" \
+  python -m omnigibson.utils.asset_utils \
+      --download_behavior_1k_assets --download_omnigibson_robot_assets --accept_license
+```
+
+Pinned versions are `behavior-1k-assets` **3.9.0** and `omnigibson-robot-assets` **3.8.2**, both
+fetched from HuggingFace (`behavior-1k/zipped-datasets`), so the host needs outbound HTTPS to
+huggingface.co. `--accept_license` pre-accepts the BEHAVIOR data agreement; the decryption key is
+downloaded only when `<data>/omnigibson.key` is missing.
+
+> **`TMPDIR` must be real disk.** The BEHAVIOR zip is ~29 GiB and is staged in `tempfile.mkdtemp()`
+> before extraction, so the download needs ~30 GiB of scratch on top of the ~36 GB result. Do not
+> let it land in an apptainer `--writable-tmpfs` overlay — that is only 64 MB and the download dies
+> part-way with `ENOSPC`. `apptainer run`, not `exec`: only the runscript activates the conda env
+> (`behavior`, Python 3.11) that OmniGibson is installed into.
+
+> **If you have installed REALM on this machine before, clear the old exports first.**
+> `setup.sh` writes `REALM_SIF` / `REALM_DATA_PATH` / `REALM_ROOT` / `REALM_LOGS` permanently into
+> `~/.bashrc`, so any later `${REALM_DATA_PATH:-<default>}` never takes its own default and a
+> "fresh" install silently writes into the old one. The giveaway is
+> `BEHAVIOR-1K dataset encryption key already installed` printed against a directory you know is
+> empty. Run `unset REALM_SIF REALM_DATA_PATH REALM_ROOT REALM_LOGS` before reinstalling.
 
 REALM's `data/` is gitignored. On a shared cluster it is normal for `data/datasets` to be a symlink
 into a shared store rather than a real directory.
 
 ## 3. Register the robot definitions
 
-**Easy to miss, and the failure is confusing.** OmniGibson 3.9.1 discovers robots by globbing the
-dataset directory for `<data>/*/models/<name>/<name>.yaml`. REALM's robot definitions live in the
-repo, not in the dataset, so they have to be linked in:
+OmniGibson 3.9.1 discovers robots by globbing the dataset directory for `<data>/*/models/<name>/<name>.yaml`. REALM's robot definitions live in the
+repo, not in the dataset, so they have to be linked in with:
 
 ```sh
 python scripts/install_robot_definitions.py
 ```
 
-Flags: `--copy` to copy instead of symlinking, `--data-path` to point at a dataset other than
-`$OMNIGIBSON_DATA_PATH`.
+**Run this once per dataset, not once per machine.** Any download or update of
+`omnigibson-robot-assets` replaces its `models/` directory and therefore removes these links —
+after which every task fails at `og.Environment` construction with
+`AssertionError: droid is not a registered robot.` Re-run the script after any robot-assets
+change. Verify with:
 
-The script installs **all five** definitions in one pass and exits on the first failure — it is
-all-or-nothing, so there is no partially-registered state to diagnose. The links are **not tracked in
-git**, so they do not come with a clone and they do not survive a fresh dataset directory: until you
-run this, **none** of REALM's robots are registered and even `--robot DROID` will fail with
-`... is not a registered robot`. See [Robots and configs](Robots-and-Configs).
+```sh
+python -c 'from omnigibson.robots import REGISTERED_ROBOTS; print(sorted(REGISTERED_ROBOTS))'
+```
+
+`droid`, `droid_mounted` and `ur` must appear alongside the stock robots.
+
+> The default installs **symlinks pointing at `/app/...`**, so they resolve only inside the
+> container and read as broken on the host. That is intended; use `--copy` if you need the dataset
+> directory to be self-contained.
+
+Optional flags: 
+
+> `--copy` to copy instead of symlinking
+
+>`--data-path` to point at a dataset other than
+`$OMNIGIBSON_DATA_PATH`.
 
 ## 4. Check that paths resolve
 
-Every harness script resolves its paths through `scripts/clara/lib/paths.sh`. Print what everything
-resolved to, and whether it exists:
+The portable Apptainer launcher uses two explicit environment variables:
 
 ```sh
-bash -c 'source scripts/clara/lib/paths.sh; realm_paths_show'
+export REALM_SIF=/path/to/realm.sif
+export REALM_DATA_PATH=/path/to/realm/data
+./scripts/run_apptainer.sh
 ```
 
-Each path line is marked `ok` or `MISSING` (the leading `(cwd)` line is informational). This is the
-first thing to run when something behaves oddly, and it is cheap.
+`REALM_DATA_PATH` is the parent directory containing `datasets/` and the writable `isaac-sim/`
+cache directories. The launcher binds `REALM_DATA_PATH/datasets` to `/data`. `setup.sh --apptainer`
+sets the same variables when it installs an image.
 
-### Pointing it at your machine
+## (Optional) Verifying the installation
 
-Only `REALM_ROOT` is derived from the script's own location. **Everything else hangs off one shared
-store, which is hardcoded to the original author's path.** So on any other machine the single most
-useful override is:
+If you suspect there is something wrong with your installation, we recommend running the test suite to verify integrity.
+With a GPU aviailable, you can check that whether all 16 perturbations pass an integrity check on one of the tasks. Open the
+release container on a GPU node as described in [Quick start](Quick-Start), then run:
 
 ```sh
-export REALM_SHARED_OG391=/your/shared/store
+python -u tests/test_perturbations_integrity.py --repeats 1 --max_steps 1
 ```
 
-with that directory laid out as `realm_og391.sif`, `data/datasets_og391/`, `logs/` and
-`stock_patch/`. That one variable fixes the image, dataset, log, stock-patch and OG-lite lookups
-together. Alternatively `realm_og391.sif`, `data/datasets/` and `logs/` inside the checkout itself
-are tried first, so a self-contained clone also resolves without any variable set.
+Success prints `ALL PERTURBATIONS PASSED INTEGRITY CHECK!`, preceded by one `<NAME>: PASS` line per
+perturbation. It uses the `debug` model type, which returns a constant action and needs nothing
+listening on a port.
 
-### Why the overrides have an `_OG391` suffix
+> ❗**Budget about 45 minutes for the test.**
+> It runs each of the 16 perturbations in its own subprocess, so it pays a full Isaac col-start boot sixteen
+> times — the `--repeats 1 --max_steps 1` budget is not what costs. Measured on one
+> L40S GPU using the release image.
 
-`paths.sh` deliberately does **not** honour `REALM_ROOT`, `REALM_SIF` or `REALM_LOGS` from the
-environment. On the machine this was developed on, the shell profile exports those names pointing at
-a **pre-port OmniGibson 1.1.1 tree and image** — so honouring them would silently select the wrong
-container and the wrong code, with no error.
-
-If you need to override a path, use the suffixed name:
-
-| Override | Selects |
-|---|---|
-| `REALM_SHARED_OG391` | the shared store the other defaults hang off |
-| `REALM_SIF_OG391` | the container image |
-| `REALM_DATA_OG391` | the dataset directory (→ `/data`) |
-| `REALM_LOGS_OG391` | the log directory (→ `/logs`) |
-| `REALM_APPDATA_OG391` | the cache directory (→ `/cache`) |
-| `REALM_STOCK_PATCH_OG391` | the patched-files directory used by `MODE=stockfix` (`rr` also honours a bare `STOCK_PATCH`, since nothing in a shell profile sets that name) |
-| `REALM_OGLITE_OG391` | the OG-lite fork used by `MODE=oglite` |
-
-`REALM_ROOT` is always the checkout that `paths.sh` itself lives in. That is deliberate: it is what
-makes **git worktrees** work. An earlier version named the main checkout absolutely, so a worktree's
-scripts bound the *main* checkout at `/app` — meaning edits made in the worktree had no effect on the
-run, silently, and fixes got tested against code that had never been changed.
-
-## 5. A GPU allocation
-
-REALM needs a GPU. On a SLURM cluster, hold an allocation and run against it rather than allocating
-per command:
+If you want a cheaper install check, the suite's `smoke` level covers a different slice — one task
+end to end plus the scene check — in ~12 minutes, against a RUNNING allocation:
 
 ```sh
-salloc --no-shell --job-name=realm-interactive --partition=l40s --nodes=1 \
-       --cpus-per-task=32 --gres=gpu:L40S:1 --mem=120G --time=24:00:00
+python tests/run_suite.py --jobid <slurm jobid> --mode stock --level smoke --strict \
+    --out tmp/suite/results.json --junit-xml tmp/suite/results.xml
 ```
 
-Then see [Quick start](Quick-Start).
-
-> ### The harness under `scripts/clara/` is site-specific
->
-> "clara" is the name of the cluster REALM is developed on. The scripts under
-> `scripts/clara/interactive/` — including `rr`, which every other page on this wiki uses — encode
-> that site's partition names, GPU types, shared-store layout and module conventions.
->
-> **They are the working reference, not a portable installer.** On a different cluster you will need
-> to adapt at least the `salloc` line, the paths in `scripts/clara/lib/paths.sh`, and anything that
-> names an absolute location outside the repo. The *structure* transfers — bind the repo at `/app`,
-> the dataset at `/data`, a log directory at `/logs`, and run through the image's runscript — and
-> `rr` is short enough to read end to end before adapting it.
->
-> There is currently no site-neutral launcher. If you write one, that is a welcome contribution.
-
-## Verifying the install
-
-The strongest check that needs no policy server — it runs all 16 perturbations against one task.
-Like everything else, it runs **inside the container** and **on the allocation**: `rr` starts the
-container wherever you invoke it, so it has to be reached through `srun`.
+Remaining tests also include:
 
 ```sh
-srun --jobid=<ID> --overlap ./scripts/clara/interactive/rr \
-  python -u tests/test_perturbations_integrity.py --repeats 1 --max_steps 1
+python tests/run_suite.py --only local --strict   # container-free
+python tests/run_suite.py --list                  # inspect the GPU/container suite
 ```
 
-Success prints `ALL PERTURBATIONS PASSED INTEGRITY CHECK!`. It uses the `debug` model type, which
-returns a constant action and needs nothing listening on a port.
+Also see [Quick start](Quick-Start) for next steps once the installation is verified.
 
 ## See also
 
 - [Quick start](Quick-Start)
-- [Running evaluations](Running-Evaluations) — `rr`, `MODE`, and the full flag surface
-- [Known issues and gotchas](Known-Issues-and-Gotchas)
+- [Running evaluations](Running-Evaluations)
